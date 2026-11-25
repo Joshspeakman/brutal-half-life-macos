@@ -83,4 +83,8 @@ if [[ -f "$BHL_ARCHIVE" ]]; then                        # after packaging: a new
     .venv/bin/python tools/originals.py keep "$BHL_ARCHIVE" "$BHL_KEPT"
     echo "The original ZIP is no longer needed: updates rebuild from $BHL_KEPT"
 fi
+# the launch window's backdrop: frames of the game itself, captured by the installed app's engine, hidden and muted, on
+# a session folder of links to the data folder (tools/bhl_frames.py: about a minute; kept frames are reused)
+echo '== the launch window: frames of the game'
+.venv/bin/python tools/bhl_frames.py "$BHL_APP" "$BHL_DATA" "$BHL_DATA/art" || echo '   (no frames: the window shows the menu art)'
 echo 'Local app built. Open it in Finder to play; no nightly build was published.'

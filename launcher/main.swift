@@ -1,5 +1,7 @@
 import AppKit
 import Darwin
+import GameController
+import QuartzCore
 
 func failure(_ message: String) -> NSError {
     NSError(domain: "BrutalHalfLife", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
@@ -36,7 +38,7 @@ struct Installation {
         guard let resource = Bundle.main.resourceURL else { throw failure("Run the installed app bundle.") }
         resources = resource
         let path = ProcessInfo.processInfo.environment["BHL_DATA_DIR"] ?? Bundle.main.object(forInfoDictionaryKey: "BHLDataDirectory") as? String
-        data = path.map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Brutal Half-Life")
+        data = path.map { URL(fileURLWithPath: $0) } ?? userHome().appendingPathComponent("Library/Application Support/Brutal Half-Life")
     }
     func validate() throws {
         for url in [runtime.appendingPathComponent("libxash.dylib"), runtime.appendingPathComponent("client_arm64.dylib"),
@@ -147,14 +149,27 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
             buildWindow()
             do { try installation.validate() } catch { view.note = error.localizedDescription; view.playEnabled = false }
             if let path = preview {
-                // development: the window as an image (--preview-open <group>)
+                // development: the window as an image, twice its size (--preview-open <group>, --preview-time <s> the
+                // animation's clock, --preview-focus <n> the keyboard focus, --preview-timing what a frame costs)
                 if let name = argument("--preview-open"), let i = view.sections.firstIndex(where: { $0.title.caseInsensitiveCompare(name) == .orderedSame }) { view.open = i }
-                guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw failure("Cannot render preview") }
-                view.cacheDisplay(in: view.bounds, to: rep)
+                if let f = argument("--preview-focus").flatMap(Int.init) { view.focus = f }
+                view.t = argument("--preview-time").flatMap(Double.init) ?? 4
+                guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width) * 2, pixelsHigh: Int(view.bounds.height) * 2, bitsPerSample: 8,
+                                                 samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0)
+                else { throw failure("Cannot render preview") }
+                rep.size = view.bounds.size                    // (before the context: its scale is the pixels over this)
+                guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { throw failure("Cannot render preview") }
+                view.displayIgnoringOpacity(view.bounds, in: ctx)
+                if CommandLine.arguments.contains("--preview-timing") {
+                    let t0 = CACurrentMediaTime()
+                    for _ in 0..<60 { view.t += 1.0 / 60; view.displayIgnoringOpacity(view.bounds, in: ctx) }
+                    print(String(format: "frame: %.1f ms", (CACurrentMediaTime() - t0) * 1000 / 60))
+                }
                 try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
                 exit(0)
             }
             window.center(); window.makeKeyAndOrderFront(nil); window.makeFirstResponder(view); NSApp.activate(ignoringOtherApps: true)
+            animate()
             checkForUpdate()
         } catch {
             if CommandLine.arguments.count > 1 { fputs(error.localizedDescription + "\n", stderr); exit(1) }
@@ -207,10 +222,14 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let updatesSection = LaunchSection("Updates")
         updatesSection.summary = { [unowned self] in let c = self.updateChoice(); return c.note.isEmpty ? c.label : "\(c.label) · \(c.note)" }
         updatesSection.activate = { [unowned self] in self.updatePressed() }
-        view = LaunchView(frame: NSRect(x: 0, y: 0, width: 780, height: 800))   // the ports' 760, plus room for the second top row
+        view = LaunchView(frame: NSRect(x: 0, y: 0, width: 980, height: 660))
         view.top = [startRow, difficultyRow]
         view.sections = [display, guide, filesSection, updatesSection]
-        view.backdrop = launcherArt("backdrop")
+        view.backdrop = launcherArt("backdrop"); view.emblem = launcherArt("logo")
+        // the slides: frames of the game itself (tools/bhl_frames.py), the mod's menu art among them
+        var scenes = (1...12).compactMap { launcherArt("play-\($0)") }
+        if let b = view.backdrop { scenes.insert(b, at: min(scenes.count, 1)) }
+        view.scenes = scenes
         view.note = "Metal graphics. Controls, sound and video detail are in the game's own Options."
         view.onPlay = { [unowned self] in self.playGame() }
         view.onQuit = { NSApp.terminate(nil) }
@@ -218,6 +237,31 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.title = "Brutal Half-Life"; window.titleVisibility = .hidden; window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true; window.backgroundColor = .black
         window.appearance = NSAppearance(named: .darkAqua); window.isReleasedWhenClosed = false; window.delegate = self; window.contentView = view
+    }
+    /// the animation, 60 times a second (in every run loop mode, so a menu or a drag doesn't stop it; idle while the
+    /// window is hidden); a controller: the d-pad or the left stick moves (held: repeats), A chooses, B goes back, Start plays
+    func animate() {
+        let t0 = CACurrentMediaTime(); var held: UInt16 = 0, next = 0.0, was: UInt32 = 0, lastT = 0.0
+        let timing = ProcessInfo.processInfo.environment["BHL_LAUNCHER_TIMING"] != nil
+        GCController.startWirelessControllerDiscovery(completionHandler: nil)
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            guard let self = self, let view = self.view, let window = self.window, window.isVisible else { return }
+            let t = CACurrentMediaTime() - t0; view.t = t
+            let key = { (code: UInt16) in
+                if let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                            characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code) { view.keyDown(with: e) }
+            }
+            if let g = (GCController.current ?? GCController.controllers().first)?.extendedGamepad, NSApp.isActive, window.isKeyWindow, NSApp.modalWindow == nil {
+                let x = g.leftThumbstick.xAxis.value, y = g.leftThumbstick.yAxis.value
+                let dir: UInt16 = g.dpad.left.isPressed || x < -0.6 ? 0x7b : g.dpad.right.isPressed || x > 0.6 ? 0x7c : g.dpad.up.isPressed || y > 0.6 ? 0x7e : g.dpad.down.isPressed || y < -0.6 ? 0x7d : 0
+                if dir != held { held = dir; next = t + 0.38; if dir != 0 { key(dir) } } else if dir != 0 && t >= next { next = t + 0.14; key(dir) }
+                let now: UInt32 = (g.buttonA.isPressed ? 1 : 0) | (g.buttonB.isPressed ? 2 : 0) | (g.buttonMenu.isPressed ? 4 : 0), down = now & ~was; was = now
+                if down & 1 != 0 { key(0x24) } else if down & 2 != 0 { key(0x35) } else if down & 4 != 0, view.playEnabled { view.onPlay?() }
+            } else { held = 0; was = 0 }
+            view.needsDisplay = true
+            if timing && t - lastT >= 1 { print(String(format: "fps: %.0f", Double(view.framesDrawn) / (t - lastT))); view.framesDrawn = 0; lastT = t; if t > 6 { NSApp.terminate(nil) } }
+        }
+        RunLoop.main.add(timer, forMode: .common)
     }
     func updateChoice() -> LaunchRow.Choice {
         updater?.choice(updateState, latest: latestCommit) ?? Updater(script: URL(fileURLWithPath: "/"), branch: "main", built: "").choice(.unavailable, latest: nil)

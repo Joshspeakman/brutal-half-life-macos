@@ -200,7 +200,7 @@ def main():
         images = resources/'Images'; images.mkdir()
         for name in ('hl.dll', 'client.dll', 'fmod.dll', 'vgui.dll'):
             shutil.copy2(ROOT/'work/images'/name, images/name)
-        run('swiftc', '-O', '-target', 'arm64-apple-macos14.0', '-framework', 'AppKit',
+        run('swiftc', '-O', '-target', 'arm64-apple-macos14.0', '-framework', 'AppKit', '-framework', 'GameController', '-framework', 'QuartzCore',
             *sorted((ROOT/'launcher').glob('*.swift')), '-o', macos/'BrutalHalfLife')
         info = dict(CFBundleExecutable='BrutalHalfLife', CFBundleIdentifier='io.github.brutal-half-life-macos',
                     CFBundleName='Brutal Half-Life', CFBundleDisplayName='Brutal Half-Life',

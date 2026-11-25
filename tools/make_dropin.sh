@@ -40,7 +40,7 @@ cp work/upstream/xash3d-fwgs/build-dropin/3rdparty/extras/extras.pk3 "$A/Content
 cp "$DEPS/bin/upx" "$A/Contents/Resources/bin/upx"
 O="$ROOT/build/dropin"; rm -rf "${O:?}"; mkdir -p "$O"
 clang -c -arch arm64 -O2 -fobjc-arc -w -I "$S" -o "$O/setup_ui.o" "$S/setup_ui.m"
-swiftc -O -D DROPIN -target "arm64-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit -framework CoreImage launcher/*.swift "$O/setup_ui.o" -o "$A/Contents/MacOS/$BIN"
+swiftc -O -D DROPIN -target "arm64-apple-macos$MACOSX_DEPLOYMENT_TARGET" -framework AppKit -framework CoreImage -framework GameController -framework QuartzCore launcher/*.swift "$O/setup_ui.o" -o "$A/Contents/MacOS/$BIN"
 sed -e "s|@REPO@|$REPO|; s|@ASSET@|$SLUG.zip|" "$S/update.sh" > "$A/Contents/MacOS/update"; chmod +x "$A/Contents/MacOS/update"
 /usr/libexec/PlistBuddy -c "Add :branch string release" "$A/Contents/Resources/Update.plist" > /dev/null
 printf '{\n  "revision": "%s",\n  "architecture": "arm64",\n  "renderer": "Metal (ANGLE)",\n  "drag_and_drop": true\n}\n' "$TAG" > "$A/Contents/Resources/Build.json"

@@ -12,11 +12,21 @@ func body(_ size: CGFloat, bold: Bool = false) -> NSFont {
         ?? .systemFont(ofSize: size, weight: bold ? .semibold : .regular)
 }
 
-/// The launch window's art (tools/bhl_art.py at install time): the mod's own main-menu background.
+/// The user's home folder: $HOME (tests point it elsewhere; BHL_LAUNCHER_HOME too), else the account's.
+func userHome() -> URL {
+    let env = ProcessInfo.processInfo.environment
+    if let h = env["BHL_LAUNCHER_HOME"] ?? env["HOME"], !h.isEmpty { return URL(fileURLWithPath: h) }
+    return FileManager.default.homeDirectoryForCurrentUser
+}
+
+/// The launch window's art: the mod's own menu background, emblem and chapter pictures (tools/bhl_art.py, in the app),
+/// and frames of the game itself (tools/bhl_frames.py, play-<n>.jpg, in the data folder's art/: kept across updates).
 func launcherArt(_ name: String) -> NSImage? {
-    // the app's own, else the drag-and-drop app's, made by its setup in the data folder (tools/bhl_art.py)
+    // the app's own, else the data folder's (the drag-and-drop app's setup makes its art there)
+    let env = ProcessInfo.processInfo.environment
+    let data = env["BHL_DATA_DIR"] ?? Bundle.main.object(forInfoDictionaryKey: "BHLDataDirectory") as? String
     let dirs = [Bundle.main.resourceURL?.appendingPathComponent("art"),
-                ProcessInfo.processInfo.environment["BHL_DATA_DIR"].map { URL(fileURLWithPath: $0).appendingPathComponent("art") }].compactMap { $0 }
+                data.map { URL(fileURLWithPath: $0).appendingPathComponent("art") }].compactMap { $0 }
     for dir in dirs {
         for ext in ["png", "jpg"] {
             if let image = NSImage(contentsOf: dir.appendingPathComponent("\(name).\(ext)")), image.size.width > 16 { return image }
