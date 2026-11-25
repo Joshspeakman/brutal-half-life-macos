@@ -171,6 +171,9 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.center(); window.makeKeyAndOrderFront(nil); window.makeFirstResponder(view); NSApp.activate(ignoringOtherApps: true)
             animate()
             checkForUpdate()
+            if ProcessInfo.processInfo.environment["BHL_LAUNCHER_PLAY"] != nil {   // testing: Play after a moment, as if clicked
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in if self?.view.playEnabled == true { self?.playGame() } }
+            }
         } catch {
             if CommandLine.arguments.count > 1 { fputs(error.localizedDescription + "\n", stderr); exit(1) }
             NSAlert(error: error).runModal(); NSApp.terminate(nil)
