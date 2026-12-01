@@ -288,8 +288,9 @@ enum CrashLog {
             let obs = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: nil) { _ in NSApp.stopModal() }
             window.center(); NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
             if let at = ProcessInfo.processInfo.environment["CRASHLOG_TEST_PRESS"].flatMap(Double.init) {   // (tests: Send, then the window closed)
-                DispatchQueue.main.asyncAfter(deadline: .now() + at) { self.send() }
-                DispatchQueue.main.asyncAfter(deadline: .now() + at + 1) { NSApp.stopModal() }
+                // (timers in the common modes: they fire in the modal loop, even one started from a main-queue block)
+                RunLoop.main.add(Timer(timeInterval: at, repeats: false) { _ in self.send() }, forMode: .common)
+                RunLoop.main.add(Timer(timeInterval: at + 1, repeats: false) { _ in NSApp.stopModal() }, forMode: .common)
             }
             NSApp.runModal(for: window)
             NotificationCenter.default.removeObserver(obs); window.orderOut(nil)
