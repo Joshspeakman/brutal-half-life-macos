@@ -120,6 +120,8 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var view: LaunchView!
     // Rows backed by the launcher's existing preference keys, so earlier choices carry over.
     var startRow: LaunchRow!, difficultyRow: LaunchRow!
+    var crashRow: LaunchRow!               // the crash log (CrashLog.swift)
+    var started = Date()
     var fullscreenRow: LaunchRow!, notchRow: LaunchRow!, sizeRow: LaunchRow!, frameRateRow: LaunchRow!, vsyncRow: LaunchRow!
     var updater: Updater?
     var updateState = UpdateState.unavailable, latestCommit: String?
@@ -137,7 +139,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var preview: String? { argument("--preview") }
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            defaults.register(defaults: ["difficulty": 1, "vsync": true, "aroundNotch": true])
+            defaults.register(defaults: ["difficulty": 1, "vsync": true, "aroundNotch": true, "crashLog": true])
             if let path = argument("--write-iconset") { try writeIconset(URL(fileURLWithPath: path)); exit(0) }
             installation = try Installation()
             if CommandLine.arguments.contains("--validate-install") { try installation.validate(); print("Installation validated"); exit(0) }
@@ -218,6 +220,10 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         saves.activate = { [unowned self] in self.openSaves() }
         let files = LaunchRow("Files & Log", [C(value: "", label: "Open in Finder", note: "Game data, settings and play logs")])
         files.activate = { [unowned self] in self.openFiles() }
+        crashRow = LaunchRow("Crash Log", [C(value: "on", label: CrashLog.toggle, note: CrashLog.note), C(value: "off", label: "Off", note: "No log is kept or shown")],
+                             index: defaults.bool(forKey: "crashLog") ? 0 : 1)
+        let crashSection = LaunchSection("Crash Log", rows: [crashRow]); crashSection.caption = CrashLog.caption
+        crashSection.summary = { [unowned self] in self.crashRow.value == "on" ? "On · Nothing personal; sent only if you choose" : "Off · No log is kept" }
         let filesSection = LaunchSection("Files", rows: [saves, files])
         filesSection.summary = { "Saved games · Settings · Play logs" }
         updater = Updater.installed()
@@ -227,7 +233,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updatesSection.activate = { [unowned self] in self.updatePressed() }
         view = LaunchView(frame: NSRect(x: 0, y: 0, width: 980, height: 660))
         view.top = [startRow, difficultyRow]
-        view.sections = [display, guide, filesSection, updatesSection]
+        view.sections = [display, guide, filesSection, crashSection, updatesSection]
         view.backdrop = launcherArt("backdrop"); view.emblem = launcherArt("logo")
         // the slides: frames of the game itself (tools/bhl_frames.py), the mod's menu art among them
         var scenes = (1...12).compactMap { launcherArt("play-\($0)") }
@@ -315,7 +321,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
             defaults.set(startRow.index, forKey: "mode"); defaults.set(sizeRow.index, forKey: "resolution")
             defaults.set(difficultyRow.index, forKey: "difficulty"); defaults.set(fullscreenRow.value == "fullscreen", forKey: "fullscreen")
             defaults.set(frameRateRow.index, forKey: "frameRate"); defaults.set(vsyncRow.value == "on", forKey: "vsync")
-            defaults.set(notchRow.value == "around", forKey: "aroundNotch")
+            defaults.set(notchRow.value == "around", forKey: "aroundNotch"); defaults.set(crashRow.value == "on", forKey: "crashLog")
             try start()
         } catch { NSAlert(error: error).runModal() }
     }
@@ -347,12 +353,15 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 flock(self.sessionLock, LOCK_UN); close(self.sessionLock); self.sessionLock = -1
                 if testScript != nil { exit(result.terminationStatus) }
                 self.window.makeKeyAndOrderFront(nil); NSApp.unhide(nil); NSApp.activate(ignoringOtherApps: true)
-                if result.terminationStatus != 0 || self.lastFailure != nil || self.runtimeFailure() != nil {
+                let failure = self.lastFailure ?? self.runtimeFailure()
+                if (result.terminationStatus != 0 || failure != nil) && self.defaults.bool(forKey: "crashLog") {
+                    self.showCrash(status: result.terminationStatus, signalled: result.terminationReason == .uncaughtSignal, failure: failure)
+                } else if result.terminationStatus != 0 || failure != nil {
                     let alert = NSAlert(); alert.messageText = "Brutal Half-Life stopped unexpectedly"
                     alert.informativeText = "Open Files & Log to inspect Last Run.log and earlier Play Logs. macOS crash reports are in Console. Your saves remain in Saved Games."; alert.runModal()
                 }
             }}
-            child = p; try p.run()
+            child = p; try p.run(); started = Date()
             if testScript == nil {
                 window.orderOut(nil); NSApp.hide(nil)
                 crashMonitor = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -367,6 +376,24 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } catch {
             child = nil; try? output?.close(); output = nil
             flock(sessionLock, LOCK_UN); close(sessionLock); sessionLock = -1; throw error
+        }
+    }
+    /// The crash log: the report composed (after waiting for the system's summary of a crash on a signal), saved, shown.
+    func showCrash(status: Int32, signalled: Bool, failure: String?) {
+        let name = Bundle.main.executableURL?.lastPathComponent ?? "BrutalHalfLife", since = started
+        let ended = signalled ? "crashed on signal \(status) (\(CrashLog.signals[status] ?? "signal"))" : status != 0 ? "exit status \(status)" : "the game reported an error"
+        let options = "\(fullscreenRow.label), \(notchRow.label), \(sizeRow.label), \(frameRateRow.label), VSync \(vsyncRow.label)"
+        let build = Updater.installed()?.built ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "local build")
+        let log = (try? String(contentsOf: installation.log, encoding: .utf8)) ?? ""
+        let data = installation.data
+        DispatchQueue.global(qos: .userInitiated).async {
+            let system = signalled && status != SIGTERM && status != SIGKILL ? CrashLog.waitForSystemSummary(process: name, since: since) : nil
+            let details = [failure ?? "", String(format: "Played: %.0f s", Date().timeIntervalSince(since))]
+            let text = CrashLog.compose(build: build, options: options, ended: ended, details: details, system: system, log: log)
+            DispatchQueue.main.async {
+                let file = CrashLog.save(text, data: data)
+                CrashLog.present(heading: "\(CrashLog.game) stopped unexpectedly.", text: text, why: failure ?? ended, file: file)
+            }
         }
     }
     func runtimeFailure() -> String? {

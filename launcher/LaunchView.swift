@@ -29,6 +29,7 @@ final class LaunchSection {
     let rows: [LaunchRow]
     var activate: (() -> Void)?
     var summary: (() -> String)?
+    var caption: String?                   // a paragraph under the rows (Crash Log)
     init(_ title: String, rows: [LaunchRow] = []) { self.title = title; self.rows = rows }
 }
 
@@ -428,6 +429,11 @@ final class LaunchView: NSView {
             text(sections[open].title.uppercased(), din(32), accent, NSRect(x: f.minX, y: f.minY + 20, width: f.width, height: 38), align: .center, shadow: sh, kern: 6)
             accentDim.withAlphaComponent(0.6).setFill(); fillOver(NSRect(x: f.minX + 30, y: f.minY + 64, width: f.width - 60, height: 1))
             drawRows(sh, lit: true)
+            if let cap = sections[open].caption, !rows.isEmpty {
+                let last = rowRect(rows.count - 1)
+                (cap as NSString).draw(with: NSRect(x: last.minX + 4, y: last.maxY + 22, width: last.width - 8, height: 110), options: [.usesLineFragmentOrigin],
+                                       attributes: [.font: body(15), .foregroundColor: textColor])
+            }
         }
         button(quitRect, open >= 0 ? "BACK" : "QUIT", code: open >= 0 ? LaunchView.hitBack : LaunchView.hitQuit, primary: false)
         button(playRect, "PLAY", code: LaunchView.hitPlay, primary: true, enabled: playEnabled)
