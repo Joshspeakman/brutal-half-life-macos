@@ -28,6 +28,33 @@ import Foundation
         let left = (try? FileManager.default.contentsOfDirectory(atPath: logs.path)) ?? []
         check(saved != nil && left.count == CrashLog.kept && !left.contains("crash-2020-01-01_00-00-05.txt"), "kept \(left.count)")
         try? FileManager.default.removeItem(at: dir)
+        // a report macOS writes (.ips): Apple's layout, every section; the image UUIDs kept, the home folder not
+        let home = NSHomeDirectory()
+        var frames = [[String: Any]](); for k in 0..<30 { frames.append(["imageOffset": 4096 + k, "symbol": k == 2 ? String(repeating: "long_cpp_name", count: 30) : "fn\(k)", "symbolLocation": k, "imageIndex": k % 2]) }
+        let body: [String: Any] = ["procName": "Game", "pid": 4242, "procPath": home + "/Games/Game", "cpuType": "ARM-64", "parentProc": "launchd", "parentPid": 1,
+            "captureTime": "2026-01-01 00:00:00", "modelCode": "Mac14,6", "osVersion": ["train": "macOS 27.3", "build": "26C5047e"], "crashReporterKey": "SECRET-MACHINE-KEY",
+            "exception": ["type": "EXC_BAD_ACCESS", "signal": "SIGSEGV", "codes": "0x1, 0x0"], "termination": ["namespace": "SIGNAL", "code": 11, "indicator": "Segmentation fault: 11"],
+            "faultingThread": 1, "threads": [["queue": "com.apple.main-thread", "frames": [frames[0]]],
+                ["triggered": true, "frames": frames, "threadState": ["x": [["value": 1], ["value": 2]], "pc": ["value": 19], "esr": ["value": 0x92000006, "description": "(Data Abort)"]]]],
+            "usedImages": [["base": 4294967296, "size": 65536, "uuid": "1b4e28ba-2fa1-11d2-883f-0016d3cca427", "name": "Game", "path": home + "/Games/Game"],
+                           ["base": 6442450944, "size": 4096, "uuid": "0e6b2b51-0000-0000-0000-000000000000", "name": "libsystem_kernel.dylib", "path": "/usr/lib/system/libsystem_kernel.dylib"]]]
+        let ipsDir = URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
+        try? FileManager.default.createDirectory(at: ipsDir, withIntermediateDirectories: true)
+        let ips = ipsDir.appendingPathComponent("Game-2026.ips")
+        try? ("{\"app_name\":\"Game\"}\n" + String(decoding: try! JSONSerialization.data(withJSONObject: body), as: UTF8.self)).write(to: ips, atomically: true, encoding: .utf8)
+        if let apple = CrashLog.appleText(ips, version: "abc1234") {
+            let r = CrashLog.report(build: "abc1234", options: "window", ended: "crashed", details: [], apple: apple, log: "last log line")
+            for sec in ["Process:", "Path:", "Identifier:", "Version:", "Code Type:", "Date/Time:", "OS Version:", "Hardware Model:", "Exception Type:", "Exception Codes:",
+                        "Termination Reason:", "Triggered by Thread:", "Thread 1 Crashed::", "Thread 0::  Dispatch queue: com.apple.main-thread",
+                        "Thread 1 crashed with ARM Thread State (64-bit):", "Binary Images:", "<1b4e28ba-2fa1-11d2-883f-0016d3cca427>", "last log line"] {
+                check(r.full.contains(sec), "no \"\(sec)\" in the report")
+            }
+            check(!r.full.contains("SECRET-MACHINE-KEY") && !r.full.contains(home) && !r.full.contains("Crashed:::") && !r.full.contains(String(repeating: "long_cpp_name", count: 10)), "left out")
+            check(r.start.contains("Thread 1 Crashed::") && !r.start.contains("Binary Images:"), "start")
+            let lu = CrashLog.issueURL(title: "Crash: x", text: r.start)?.absoluteString ?? ""
+            check(lu.count <= CrashLog.urlMax && lu.contains("clipboard"), "link")
+        } else { check(false, "the .ips was not read") }
+        try? FileManager.default.removeItem(at: ipsDir)
         if fails > 0 { print("\(fails) failed"); exit(1) }
         print("crash_log_test: all passed")
     }

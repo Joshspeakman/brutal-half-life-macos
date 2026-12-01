@@ -56,7 +56,7 @@ enum CrashLog {
         sub(&s, #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#, "(e-mail)")
         sub(&s, #"(?<![0-9.])(?!(?:127\.0\.0\.1|0\.0\.0\.0)(?![0-9.]))(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])"#, "(address)")
         sub(&s, #"(?<![0-9A-Fa-f\:])(?:[0-9A-Fa-f]{2}[\-\:]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f\:])"#, "(hardware address)")
-        sub(&s, #"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"#, "(id)")
+        sub(&s, #"(?<![<0-9A-Fa-f])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"#, "(id)")   // (a binary image's <uuid> names a build: kept)
         return s
     }
 
@@ -96,6 +96,107 @@ enum CrashLog {
         return nil
     }
 
+
+    /// The newest report macOS wrote (.ips) for the program `name` (and process `pid`, when not 0) since `since`.
+    static func ipsPath(process name: String, pid: Int32 = 0, since: Date) -> URL? {
+        let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DiagnosticReports")
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        return files.filter { f in
+            guard f.pathExtension == "ips", f.lastPathComponent.hasPrefix(name + "-"),
+                  ((try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast) >= since.addingTimeInterval(-5) else { return false }
+            return pid == 0 || (ipsBody(f)?["pid"] as? NSNumber)?.int32Value == pid
+        }.max { a, b in ((try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
+                        < ((try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast) }
+    }
+    static func ipsBody(_ file: URL) -> [String: Any]? {
+        guard let text = try? String(contentsOf: file, encoding: .utf8), let split = text.firstIndex(of: "\n") else { return nil }
+        return try? JSONSerialization.jsonObject(with: Data(text[split...].utf8)) as? [String: Any]
+    }
+    /// The same, waiting for it: macOS writes it a few seconds after the program ended (call off the main thread).
+    static func waitForIps(process name: String, pid: Int32 = 0, since: Date, seconds: Double = 20) -> URL? {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end { if let f = ipsPath(process: name, pid: pid, since: since) { return f }; usleep(500_000) }
+        return nil
+    }
+    /// The .ips as Apple shows it: the process, the exception, every thread's backtrace, the crashed thread's registers
+    /// and the binary images. Returns (the whole text, its start up to the crashed thread's backtrace). Identifiers of
+    /// the machine in the file (the crash reporter key, boot and sleep ids) are left out.
+    static func appleText(_ file: URL, version: String) -> (full: String, start: String)? {
+        guard let b = ipsBody(file) else { return nil }
+        func str(_ v: Any?) -> String { (v as? String) ?? (v as? NSNumber)?.stringValue ?? "" }
+        func hex(_ v: Any?) -> String { String(format: "0x%016llx", (v as? NSNumber)?.uint64Value ?? 0) }
+        var L = [String]()
+        func kv(_ k: String, _ v: String) { if !v.isEmpty { L.append((k + ":").padding(toLength: 23, withPad: " ", startingAt: 0) + v) } }
+        let bi = b["bundleInfo"] as? [String: Any] ?? [:], os = b["osVersion"] as? [String: Any] ?? [:]
+        kv("Process", "\(str(b["procName"])) [\(str(b["pid"]))]"); kv("Path", str(b["procPath"]))
+        kv("Identifier", str(bi["CFBundleIdentifier"]).isEmpty ? str(b["procName"]) : str(bi["CFBundleIdentifier"]))
+        kv("Version", version.isEmpty ? str(bi["CFBundleShortVersionString"]) : version)
+        kv("Code Type", "\(str(b["cpuType"])) (\((b["translated"] as? Bool) == true ? "Translated" : "Native"))")
+        kv("Parent Process", "\(str(b["parentProc"])) [\(str(b["parentPid"]))]"); kv("Date/Time", str(b["captureTime"])); kv("Launch Time", str(b["procLaunch"]))
+        kv("OS Version", "\(str(os["train"])) (\(str(os["build"])))"); kv("Hardware Model", str(b["modelCode"])); L.append("")
+        let ex = b["exception"] as? [String: Any] ?? [:]
+        kv("Exception Type", "\(str(ex["type"])) (\(str(ex["signal"])))"); kv("Exception Codes", str(ex["codes"])); kv("Exception Subtype", str(ex["subtype"]))
+        if let te = b["termination"] as? [String: Any] { kv("Termination Reason", "Namespace \(str(te["namespace"])), Code \(str(te["code"])) \(str(te["indicator"]))") }
+        if let asi = b["asi"] as? [String: Any] { for (_, v) in asi { for m in (v as? [Any] ?? []) { L.append("Application Specific Information: \(str(m))") } } }
+        let images = b["usedImages"] as? [[String: Any]] ?? [], threads = b["threads"] as? [[String: Any]] ?? []
+        let fault = (b["faultingThread"] as? Int) ?? threads.firstIndex { $0["triggered"] as? Bool == true } ?? -1
+        L.append(""); kv("Triggered by Thread", String(fault)); L.append("")
+        var startEnd = L.count
+        for (t, th) in threads.enumerated() {
+            let extra = !str(th["queue"]).isEmpty ? "  Dispatch queue: " + str(th["queue"]) : !str(th["name"]).isEmpty ? " " + str(th["name"]) : ""
+            L.append("Thread \(t)\(t == fault ? " Crashed" : "")::\(extra)")
+            for (i, fr) in (th["frames"] as? [[String: Any]] ?? []).enumerated() {
+                let ii = fr["imageIndex"] as? Int ?? -1, im = ii >= 0 && ii < images.count ? images[ii] : [:]
+                let base = (im["base"] as? NSNumber)?.uint64Value ?? 0, off = (fr["imageOffset"] as? NSNumber)?.uint64Value ?? 0
+                var sym = str(fr["symbol"]); if sym.count > 96 { sym = String(sym.prefix(96)) + "…" }   // (C++ names can run to thousands)
+                let where_ = sym.isEmpty ? String(format: "0x%llx + %llu", base, off) : "\(sym) + \((fr["symbolLocation"] as? NSNumber)?.int64Value ?? 0)"
+                let name = str(im["name"]).isEmpty ? "???" : str(im["name"])
+                L.append(String(i).padding(toLength: 4, withPad: " ", startingAt: 0) + name.padding(toLength: max(30, name.count), withPad: " ", startingAt: 0)
+                         + "\t" + String(format: "0x%016llx ", base &+ off) + where_)
+            }
+            L.append(""); if t == fault { startEnd = L.count }
+        }
+        if fault >= 0, fault < threads.count, let ts = threads[fault]["threadState"] as? [String: Any] {
+            L.append("Thread \(fault) crashed with ARM Thread State (64-bit):")
+            let x = ts["x"] as? [[String: Any]] ?? []; var row = ""
+            for (i, r) in x.enumerated() {
+                row += ("x\(i)").leftPad(6) + ": " + hex(r["value"])
+                if i % 4 == 3 || i + 1 == x.count { L.append("  " + row); row = "" }
+            }
+            var r2 = ""; for k in ["fp", "lr", "sp", "pc", "cpsr"] { if let v = ts[k] as? [String: Any] { r2 += k.leftPad(6) + ": " + hex(v["value"]) } }
+            if !r2.isEmpty { L.append("  " + r2) }
+            var r3 = ""
+            if let v = ts["far"] as? [String: Any] { r3 += "   far: " + hex(v["value"]) }
+            if let v = ts["esr"] as? [String: Any] { r3 += "  esr: " + hex(v["value"]) + " " + str(v["description"]) }
+            if !r3.isEmpty { L.append("  " + r3) }
+            L.append("")
+        }
+        L.append("Binary Images:")
+        for im in images {
+            let base = (im["base"] as? NSNumber)?.uint64Value ?? 0, size = (im["size"] as? NSNumber)?.uint64Value ?? 0
+            let ver = str(im["CFBundleShortVersionString"]).isEmpty ? "*" : str(im["CFBundleShortVersionString"])
+            L.append(String(format: "0x%llx", base).leftPad(18) + " - " + String(format: "0x%llx", base &+ (size > 0 ? size - 1 : 0)).leftPad(18)
+                     + " \(str(im["name"]).isEmpty ? "???" : str(im["name"])) (\(ver)) <\(str(im["uuid"]))> \(str(im["path"]))")
+        }
+        return (L.joined(separator: "\n"), L.prefix(startEnd).joined(separator: "\n"))
+    }
+    /// The report: our head (the program, build, options, how it ended, its own error line), the macOS report in
+    /// Apple's layout, the end of the session log. Returns (the whole report, its start for the issue link).
+    static func report(build: String, options: String, ended: String, details: [String], apple: (full: String, start: String)?, log: String) -> (full: String, start: String) {
+        var head = ["\(game): crash report", "", "Game: \(game)", "Build: \(build)",
+                    "macOS: \(sysctl("kern.osproductversion")) (\(sysctl("kern.osversion")))", "Mac: \(sysctl("hw.model")) (\(sysctl("machdep.cpu.brand_string")))",
+                    "Options: \(options)", "", "Ended: \(ended)"]
+        head += details.filter { !$0.isEmpty }.map { "  " + $0 }
+        var full = head, start = head
+        if let apple {
+            full += ["", "---- The report macOS wrote for this crash ----", "", apple.full]
+            start += ["", "---- The report macOS wrote for this crash (its start) ----", "", apple.start]
+        }
+        let tail = log.split(separator: "\n", omittingEmptySubsequences: true).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.suffix(logLines)
+        if !tail.isEmpty { full += ["", "Session log (last lines):"] + tail.map(String.init) }
+        full += ["", "Nothing personal is in this report: no name, no files, no game media."]
+        return (scrub(full.joined(separator: "\n")), scrub(start.joined(separator: "\n")))
+    }
     /// The report's text.
     static func compose(build: String, options: String, ended: String, details: [String], system: String?, log: String) -> String {
         var lines = ["\(game): crash report", "", "Game: \(game)", "Build: \(build)",
@@ -133,7 +234,7 @@ enum CrashLog {
     }
     static func issueURL(title: String, text: String) -> URL? {
         let base = "https://github.com/\(repository)/issues/new?labels=crash&title=\(escape(title))&body="
-        let tail = "\n```\n\nWhat were you doing when it stopped? (optional)\n"
+        let tail = "\n```\n\nThe full report is on your clipboard (Send report copied it): paste it here.\n\nWhat were you doing when it stopped? (optional)\n"
         var body = "```\n" + text + tail, keep = text.count
         while base.count + escape(body).count > urlMax && keep > 200 {
             keep = keep * 4 / 5
@@ -149,23 +250,24 @@ enum CrashLog {
     /// The window a crash brings up: the log as saved, and what to do with it (modal until Close).
     final class Panel: NSObject {
         let text: String, title: String, file: URL?
+        var start: String?
         let window: NSWindow
         init(heading: String, text: String, title: String, file: URL?) {
             self.text = text; self.title = title; self.file = file
-            let W: CGFloat = 640, H: CGFloat = 520
+            let W: CGFloat = 720, H: CGFloat = 620
             window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: W, height: H), styleMask: [.titled, .closable], backing: .buffered, defer: false)
             super.init()
             window.isReleasedWhenClosed = false; window.title = "\(game) crash log"; window.appearance = NSAppearance(named: .darkAqua)
             let v = window.contentView!
             func label(_ s: String, _ f: NSFont, _ c: NSColor, _ r: NSRect) { let t = NSTextField(wrappingLabelWithString: s); t.font = f; t.textColor = c; t.frame = r; t.isSelectable = false; v.addSubview(t) }
             label(heading, .boldSystemFont(ofSize: 17), .labelColor, NSRect(x: 24, y: H - 46, width: W - 48, height: 24))
-            label("This is the crash log that was saved. It holds the game, the error and your macOS version: nothing personal, no files, no game media.",
+            label("This is the crash log that was saved: the game, the error, and the report macOS wrote for this crash, with every thread. Nothing personal is in it: no name, no files, no game media.",
                   .systemFont(ofSize: 12.5), .secondaryLabelColor, NSRect(x: 24, y: H - 86, width: W - 48, height: 36))
             let sv = NSScrollView(frame: NSRect(x: 24, y: 116, width: W - 48, height: H - 214)); sv.hasVerticalScroller = true; sv.borderType = .bezelBorder
             let tv = NSTextView(frame: NSRect(origin: .zero, size: sv.contentSize)); tv.isEditable = false; tv.isSelectable = true
             tv.font = .monospacedSystemFont(ofSize: 11, weight: .regular); tv.textContainerInset = NSSize(width: 6, height: 6); tv.string = text
             tv.autoresizingMask = [.width]; sv.documentView = tv; v.addSubview(sv)
-            label("Send report opens a GitHub page with this text filled in. You read it there and choose whether to submit it; nothing is sent before that.",
+            label("Send report copies the whole report to your clipboard and opens a GitHub page with its start filled in: paste the rest there, read it, and choose whether to submit it. Nothing is sent before that.",
                   .systemFont(ofSize: 11), .secondaryLabelColor, NSRect(x: 24, y: 64, width: W - 48, height: 32))
             func button(_ t: String, _ a: Selector, _ r: NSRect, key: String = "") { let b = NSButton(title: t, target: self, action: a); b.frame = r; b.bezelStyle = .rounded; b.keyEquivalent = key; v.addSubview(b) }
             button("Copy", #selector(copyText), NSRect(x: 20, y: 16, width: 90, height: 32))
@@ -176,16 +278,29 @@ enum CrashLog {
         @objc func copyText() { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string) }
         @objc func showFile() { if let file { NSWorkspace.shared.activateFileViewerSelecting([file]) } }
         @objc func close() { NSApp.stopModal() }
-        @objc func send() { if let u = CrashLog.issueURL(title: title, text: text) { NSWorkspace.shared.open(u) } }
+        @objc func send() {
+            copyText()                                             // the whole report, to paste on the issue page
+            guard let u = CrashLog.issueURL(title: title, text: start ?? text) else { return }
+            if let test = ProcessInfo.processInfo.environment["CRASHLOG_TEST_SEND"] { try? u.absoluteString.write(toFile: test, atomically: true, encoding: .utf8) }   // (tests)
+            else { NSWorkspace.shared.open(u) }
+        }
         func run() {
             let obs = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: nil) { _ in NSApp.stopModal() }
             window.center(); NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
+            if let at = ProcessInfo.processInfo.environment["CRASHLOG_TEST_PRESS"].flatMap(Double.init) {   // (tests: Send, then the window closed)
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) { self.send() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + at + 1) { NSApp.stopModal() }
+            }
             NSApp.runModal(for: window)
             NotificationCenter.default.removeObserver(obs); window.orderOut(nil)
         }
     }
-    static func present(heading: String, text: String, why: String, file: URL?) {
-        let p = Panel(heading: heading, text: text, title: title(why), file: file)
+    static func present(heading: String, text: String, why: String, file: URL?, start: String? = nil) {
+        let p = Panel(heading: heading, text: text, title: title(why), file: file); p.start = start
         withExtendedLifetime(p) { p.run() }
     }
+}
+
+extension String {
+    func leftPad(_ n: Int) -> String { count >= n ? self : String(repeating: " ", count: n - count) + self }
 }

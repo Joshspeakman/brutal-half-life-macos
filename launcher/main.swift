@@ -355,7 +355,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.window.makeKeyAndOrderFront(nil); NSApp.unhide(nil); NSApp.activate(ignoringOtherApps: true)
                 let failure = self.lastFailure ?? self.runtimeFailure()
                 if (result.terminationStatus != 0 || failure != nil) && self.defaults.bool(forKey: "crashLog") {
-                    self.showCrash(status: result.terminationStatus, signalled: result.terminationReason == .uncaughtSignal, failure: failure)
+                    self.showCrash(status: result.terminationStatus, signalled: result.terminationReason == .uncaughtSignal, failure: failure, pid: result.processIdentifier)
                 } else if result.terminationStatus != 0 || failure != nil {
                     let alert = NSAlert(); alert.messageText = "Brutal Half-Life stopped unexpectedly"
                     alert.informativeText = "Open Files & Log to inspect Last Run.log and earlier Play Logs. macOS crash reports are in Console. Your saves remain in Saved Games."; alert.runModal()
@@ -379,7 +379,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     /// The crash log: the report composed (after waiting for the system's summary of a crash on a signal), saved, shown.
-    func showCrash(status: Int32, signalled: Bool, failure: String?) {
+    func showCrash(status: Int32, signalled: Bool, failure: String?, pid: Int32) {
         let name = Bundle.main.executableURL?.lastPathComponent ?? "BrutalHalfLife", since = started
         let ended = signalled ? "crashed on signal \(status) (\(CrashLog.signals[status] ?? "signal"))" : status != 0 ? "exit status \(status)" : "the game reported an error"
         let options = "\(fullscreenRow.label), \(notchRow.label), \(sizeRow.label), \(frameRateRow.label), VSync \(vsyncRow.label)"
@@ -387,12 +387,12 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let log = (try? String(contentsOf: installation.log, encoding: .utf8)) ?? ""
         let data = installation.data
         DispatchQueue.global(qos: .userInitiated).async {
-            let system = signalled && status != SIGTERM && status != SIGKILL ? CrashLog.waitForSystemSummary(process: name, since: since) : nil
+            let ips = signalled && status != SIGTERM && status != SIGKILL ? CrashLog.waitForIps(process: name, pid: pid, since: since) : nil
             let details = [failure ?? "", String(format: "Played: %.0f s", Date().timeIntervalSince(since))]
-            let text = CrashLog.compose(build: build, options: options, ended: ended, details: details, system: system, log: log)
+            let r = CrashLog.report(build: build, options: options, ended: ended, details: details, apple: ips.flatMap { CrashLog.appleText($0, version: build) }, log: log)
             DispatchQueue.main.async {
-                let file = CrashLog.save(text, data: data)
-                CrashLog.present(heading: "\(CrashLog.game) stopped unexpectedly.", text: text, why: failure ?? ended, file: file)
+                let file = CrashLog.save(r.full, data: data)
+                CrashLog.present(heading: "\(CrashLog.game) stopped unexpectedly.", text: r.full, why: failure ?? ended, file: file, start: r.start)
             }
         }
     }
