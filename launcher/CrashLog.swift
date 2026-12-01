@@ -82,7 +82,8 @@ enum CrashLog {
             lines.append("Faulting thread \(faulting):")
             for (index, frame) in fr.prefix(frames).enumerated() {
                 let image = (frame["imageIndex"] as? Int).flatMap { $0 < images.count ? images[$0] : nil } ?? "?"
-                let symbol = frame["symbol"] as? String ?? String(format: "0x%llx", (frame["imageOffset"] as? NSNumber)?.uint64Value ?? 0)
+                var symbol = frame["symbol"] as? String ?? String(format: "0x%llx", (frame["imageOffset"] as? NSNumber)?.uint64Value ?? 0)
+                if symbol.count > 96 { symbol = String(symbol.prefix(96)) + "…" }   // (C++ names can run to thousands)
                 lines.append("  \(index)  \(image)  \(symbol) + \((frame["symbolLocation"] as? NSNumber)?.intValue ?? 0)")
             }
         }
