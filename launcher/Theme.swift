@@ -34,3 +34,25 @@ func launcherArt(_ name: String) -> NSImage? {
     }
     return nil
 }
+
+/// The title's emblem: the stone λ disc from the mod's menu background (its ring centred 24.06% across and 28.8% down,
+/// its radius 20.46% of the height), cut round at the art's own resolution (about 440 pixels across, sharp at twice the
+/// size it's drawn); without that art, game.ico's largest image (logo.png, a small icon blown up).
+func launcherEmblem(_ backdrop: NSImage?) -> NSImage? {
+    guard let art = backdrop, let cg = art.cgImage(forProposedRect: nil, context: nil, hints: nil), cg.height >= 540 else { return launcherArt("logo") }
+    let w = CGFloat(cg.width), h = CGFloat(cg.height)
+    let r = (h * 0.2046).rounded(.down), side = Int(r * 2)
+    let crop = CGRect(x: (w * 0.2406 - r).rounded(), y: (h * 0.2880 - r).rounded(), width: r * 2, height: r * 2)   // (y down)
+    guard let disc = cg.cropping(to: crop),
+          let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8, samplesPerPixel: 4,
+                                        hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+          let ctx = NSGraphicsContext(bitmapImageRep: bitmap) else { return launcherArt("logo") }
+    NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = ctx
+    ctx.imageInterpolation = .high
+    let rect = CGRect(x: 0, y: 0, width: side, height: side)
+    ctx.cgContext.addEllipse(in: rect.insetBy(dx: 1.5, dy: 1.5)); ctx.cgContext.clip()   // (just inside the ring's edge: no wall)
+    ctx.cgContext.draw(disc, in: rect)
+    NSGraphicsContext.restoreGraphicsState()
+    let image = NSImage(size: NSSize(width: side, height: side)); image.addRepresentation(bitmap)
+    return image
+}

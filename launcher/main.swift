@@ -234,7 +234,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         view = LaunchView(frame: NSRect(x: 0, y: 0, width: 980, height: 660))
         view.top = [startRow, difficultyRow]
         view.sections = [display, guide, filesSection, crashSection, updatesSection]
-        view.backdrop = launcherArt("backdrop"); view.emblem = launcherArt("logo")
+        view.backdrop = launcherArt("backdrop"); view.emblem = launcherEmblem(view.backdrop)
         // the slides: frames of the game itself (tools/bhl_frames.py), the mod's menu art among them
         var scenes = (1...12).compactMap { launcherArt("play-\($0)") }
         if let b = view.backdrop { scenes.insert(b, at: min(scenes.count, 1)) }

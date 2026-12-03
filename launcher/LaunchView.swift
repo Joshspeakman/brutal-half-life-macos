@@ -43,7 +43,7 @@ final class LaunchView: NSView {
     var focus = 0, hover = hitNone, pressed = hitNone
     var backdrop: NSImage?                 // the mod's menu art (the portrait is cut from it)
     var scenes: [NSImage] = []             // the backdrop's slides
-    var emblem: NSImage?                   // the mod's λ emblem (game.ico)
+    var emblem: NSImage?                   // the mod's λ emblem (launcherEmblem: cut from the menu art)
     var note = ""
     var playEnabled = true
     var t: Double = 0                      // the animation's clock
