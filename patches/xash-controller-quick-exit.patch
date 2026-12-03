@@ -1,0 +1,44 @@
+diff --git a/engine/platform/sdl2/host_sdl2.c b/engine/platform/sdl2/host_sdl2.c
+index fbcc883..f793a04 100644
+--- a/engine/platform/sdl2/host_sdl2.c
++++ b/engine/platform/sdl2/host_sdl2.c
+@@ -433,6 +433,18 @@ void Platform_RunEvents( void )
+ 	while( host.status != HOST_CRASHED && !host.shutdown_issued && SDL_PollEvent( &event ) )
+ 		SDLash_EventHandler( &event );
+ 
++	{	// quick exit (macOS port): Back + Start held 1.5 seconds quits, in the game or its menus
++		qboolean SDLash_QuickExitHeld( void );
++		static double held_since;
++		if( !SDLash_QuickExitHeld( )) held_since = 0;
++		else if( !held_since ) held_since = Sys_DoubleTime();
++		else if( Sys_DoubleTime() - held_since >= 1.5 && !host.shutdown_issued )
++		{
++			Con_Printf( "controller: Back + Start held: quit\n" );
++			Sys_Quit( "controller quick exit" );
++		}
++	}
++
+ #if XASH_PSVITA
+ 	PSVita_InputUpdate();
+ #endif
+diff --git a/engine/platform/sdl2/joy_sdl2.c b/engine/platform/sdl2/joy_sdl2.c
+index 99d45b0..aca6b5e 100644
+--- a/engine/platform/sdl2/joy_sdl2.c
++++ b/engine/platform/sdl2/joy_sdl2.c
+@@ -52,6 +52,16 @@ static SDL_GameController *g_current_gamepad;
+ static SDL_GameController **g_gamepads;
+ static size_t g_num_gamepads;
+ 
++/* Quick exit from the couch (macOS port): Back (View) and Start (Menu) held together on any controller */
++qboolean SDLash_QuickExitHeld( void )
++{
++	for( size_t i = 0; i < g_num_gamepads; i++ )
++		if( g_gamepads[i] && SDL_GameControllerGetButton( g_gamepads[i], SDL_CONTROLLER_BUTTON_BACK )
++			&& SDL_GameControllerGetButton( g_gamepads[i], SDL_CONTROLLER_BUTTON_START ))
++			return true;
++	return getenv( "DS_QA_QUIT" ) && !Q_strcmp( getenv( "DS_QA_QUIT" ), "hold" ) && Sys_DoubleTime() > 3.0;
++}
++
+ #define CALIBRATION_TIME 5.0f
+ 
+ static struct

@@ -1,5 +1,7 @@
 import AppKit
 import Darwin
+import GameController
+import QuartzCore
 
 func failure(_ message: String) -> NSError {
     NSError(domain: "BrutalHalfLife", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
@@ -9,6 +11,9 @@ struct Installation {
     let resources: URL
     let data: URL
     var runtime: URL { resources.appendingPathComponent("Runtime") }
+    /// The drag-and-drop app: the game's library and images, set up on this Mac (tools/dropin_build.py), else nil
+    var gameLib: URL? { ProcessInfo.processInfo.environment["BHL_GAME_LIB"].map { URL(fileURLWithPath: $0) } }
+    var images: URL { gameLib?.appendingPathComponent("Images") ?? resources.appendingPathComponent("Images") }
     var mod: URL { data.appendingPathComponent("bhl") }
     var saves: URL { mod.appendingPathComponent("save") }
     var log: URL { data.appendingPathComponent("Last Run.log") }
@@ -33,13 +38,13 @@ struct Installation {
         guard let resource = Bundle.main.resourceURL else { throw failure("Run the installed app bundle.") }
         resources = resource
         let path = ProcessInfo.processInfo.environment["BHL_DATA_DIR"] ?? Bundle.main.object(forInfoDictionaryKey: "BHLDataDirectory") as? String
-        data = path.map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Brutal Half-Life")
+        data = path.map { URL(fileURLWithPath: $0) } ?? userHome().appendingPathComponent("Library/Application Support/Brutal Half-Life")
     }
     func validate() throws {
         for url in [runtime.appendingPathComponent("libxash.dylib"), runtime.appendingPathComponent("client_arm64.dylib"),
                     runtime.appendingPathComponent("libref_metal.dylib"), runtime.appendingPathComponent("libEGL.dylib"),
                     runtime.appendingPathComponent("libGLESv2.dylib"),
-                    runtime.appendingPathComponent("hl_arm64.dylib"), resources.appendingPathComponent("Images/hl.dll"),
+                    runtime.appendingPathComponent("hl_arm64.dylib"), images.appendingPathComponent("hl.dll"),
                     data.appendingPathComponent("native-install.json"), data.appendingPathComponent("valve/halflife.wad"),
                     mod.appendingPathComponent("maps/start.bsp")] {
             guard FileManager.default.fileExists(atPath: url.path) else { throw failure("Missing \(url.lastPathComponent). Rebuild this app with your Half-Life files and the BHL v3 archive.") }
@@ -61,10 +66,10 @@ struct Installation {
         let p = Process(); p.executableURL = Bundle.main.executableURL; p.currentDirectoryURL = data
         var env = ProcessInfo.processInfo.environment
         for key in env.keys where key.hasPrefix("BHL_") || key.hasPrefix("SDL_") || key.hasPrefix("DYLD_") || key.hasPrefix("XASH3D_") { env.removeValue(forKey: key) }
-        env["BHL_IMAGE_DIR"] = resources.appendingPathComponent("Images").path
+        env["BHL_IMAGE_DIR"] = images.path
         env["XASH3D_BASEDIR"] = data.path
         env["XASH3D_EXTRAS_PAK1"] = resources.appendingPathComponent("extras.pk3").path
-        env["DYLD_LIBRARY_PATH"] = runtime.path
+        env["DYLD_LIBRARY_PATH"] = gameLib.map { runtime.path + ":" + $0.path } ?? runtime.path   /* (the downloaded app: + the game's library) */
         env["SDL_EGL_LIBRARY"] = runtime.appendingPathComponent("libEGL.dylib").path
         env["SDL_OPENGL_LIBRARY"] = runtime.appendingPathComponent("libGLESv2.dylib").path
         env["ANGLE_DEFAULT_PLATFORM"] = "metal"
@@ -115,6 +120,8 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var view: LaunchView!
     // Rows backed by the launcher's existing preference keys, so earlier choices carry over.
     var startRow: LaunchRow!, difficultyRow: LaunchRow!
+    var crashRow: LaunchRow!               // the crash log (CrashLog.swift)
+    var started = Date()
     var fullscreenRow: LaunchRow!, notchRow: LaunchRow!, sizeRow: LaunchRow!, frameRateRow: LaunchRow!, vsyncRow: LaunchRow!
     var updater: Updater?
     var updateState = UpdateState.unavailable, latestCommit: String?
@@ -132,7 +139,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var preview: String? { argument("--preview") }
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            defaults.register(defaults: ["difficulty": 1, "vsync": true, "aroundNotch": true])
+            defaults.register(defaults: ["difficulty": 1, "vsync": true, "aroundNotch": true, "crashLog": true])
             if let path = argument("--write-iconset") { try writeIconset(URL(fileURLWithPath: path)); exit(0) }
             installation = try Installation()
             if CommandLine.arguments.contains("--validate-install") { try installation.validate(); print("Installation validated"); exit(0) }
@@ -144,15 +151,31 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
             buildWindow()
             do { try installation.validate() } catch { view.note = error.localizedDescription; view.playEnabled = false }
             if let path = preview {
-                // development: the window as an image (--preview-open <group>)
+                // development: the window as an image, twice its size (--preview-open <group>, --preview-time <s> the
+                // animation's clock, --preview-focus <n> the keyboard focus, --preview-timing what a frame costs)
                 if let name = argument("--preview-open"), let i = view.sections.firstIndex(where: { $0.title.caseInsensitiveCompare(name) == .orderedSame }) { view.open = i }
-                guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw failure("Cannot render preview") }
-                view.cacheDisplay(in: view.bounds, to: rep)
+                if let f = argument("--preview-focus").flatMap(Int.init) { view.focus = f }
+                view.t = argument("--preview-time").flatMap(Double.init) ?? 4
+                guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width) * 2, pixelsHigh: Int(view.bounds.height) * 2, bitsPerSample: 8,
+                                                 samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0)
+                else { throw failure("Cannot render preview") }
+                rep.size = view.bounds.size                    // (before the context: its scale is the pixels over this)
+                guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { throw failure("Cannot render preview") }
+                view.displayIgnoringOpacity(view.bounds, in: ctx)
+                if CommandLine.arguments.contains("--preview-timing") {
+                    let t0 = CACurrentMediaTime()
+                    for _ in 0..<60 { view.t += 1.0 / 60; view.displayIgnoringOpacity(view.bounds, in: ctx) }
+                    print(String(format: "frame: %.1f ms", (CACurrentMediaTime() - t0) * 1000 / 60))
+                }
                 try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
                 exit(0)
             }
             window.center(); window.makeKeyAndOrderFront(nil); window.makeFirstResponder(view); NSApp.activate(ignoringOtherApps: true)
+            animate()
             checkForUpdate()
+            if ProcessInfo.processInfo.environment["BHL_LAUNCHER_PLAY"] != nil {   // testing: Play after a moment, as if clicked
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in if self?.view.playEnabled == true { self?.playGame() } }
+            }
         } catch {
             if CommandLine.arguments.count > 1 { fputs(error.localizedDescription + "\n", stderr); exit(1) }
             NSAlert(error: error).runModal(); NSApp.terminate(nil)
@@ -197,6 +220,10 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         saves.activate = { [unowned self] in self.openSaves() }
         let files = LaunchRow("Files & Log", [C(value: "", label: "Open in Finder", note: "Game data, settings and play logs")])
         files.activate = { [unowned self] in self.openFiles() }
+        crashRow = LaunchRow("Crash Log", [C(value: "on", label: CrashLog.toggle, note: CrashLog.note), C(value: "off", label: "Off", note: "No log is kept or shown")],
+                             index: defaults.bool(forKey: "crashLog") ? 0 : 1)
+        let crashSection = LaunchSection("Crash Log", rows: [crashRow]); crashSection.caption = CrashLog.caption
+        crashSection.summary = { [unowned self] in self.crashRow.value == "on" ? "On · Nothing personal; sent only if you choose" : "Off · No log is kept" }
         let filesSection = LaunchSection("Files", rows: [saves, files])
         filesSection.summary = { "Saved games · Settings · Play logs" }
         updater = Updater.installed()
@@ -204,10 +231,14 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let updatesSection = LaunchSection("Updates")
         updatesSection.summary = { [unowned self] in let c = self.updateChoice(); return c.note.isEmpty ? c.label : "\(c.label) · \(c.note)" }
         updatesSection.activate = { [unowned self] in self.updatePressed() }
-        view = LaunchView(frame: NSRect(x: 0, y: 0, width: 780, height: 800))   // the ports' 760, plus room for the second top row
+        view = LaunchView(frame: NSRect(x: 0, y: 0, width: 980, height: 660))
         view.top = [startRow, difficultyRow]
-        view.sections = [display, guide, filesSection, updatesSection]
-        view.backdrop = launcherArt("backdrop")
+        view.sections = [display, guide, filesSection, crashSection, updatesSection]
+        view.backdrop = launcherArt("backdrop"); view.emblem = launcherEmblem(view.backdrop)
+        // the slides: frames of the game itself (tools/bhl_frames.py), the mod's menu art among them
+        var scenes = (1...12).compactMap { launcherArt("play-\($0)") }
+        if let b = view.backdrop { scenes.insert(b, at: min(scenes.count, 1)) }
+        view.scenes = scenes
         view.note = "Metal graphics. Controls, sound and video detail are in the game's own Options."
         view.onPlay = { [unowned self] in self.playGame() }
         view.onQuit = { NSApp.terminate(nil) }
@@ -215,6 +246,31 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.title = "Brutal Half-Life"; window.titleVisibility = .hidden; window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true; window.backgroundColor = .black
         window.appearance = NSAppearance(named: .darkAqua); window.isReleasedWhenClosed = false; window.delegate = self; window.contentView = view
+    }
+    /// the animation, 60 times a second (in every run loop mode, so a menu or a drag doesn't stop it; idle while the
+    /// window is hidden); a controller: the d-pad or the left stick moves (held: repeats), A chooses, B goes back, Start plays
+    func animate() {
+        let t0 = CACurrentMediaTime(); var held: UInt16 = 0, next = 0.0, was: UInt32 = 0, lastT = 0.0
+        let timing = ProcessInfo.processInfo.environment["BHL_LAUNCHER_TIMING"] != nil
+        GCController.startWirelessControllerDiscovery(completionHandler: nil)
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            guard let self = self, let view = self.view, let window = self.window, window.isVisible else { return }
+            let t = CACurrentMediaTime() - t0; view.t = t
+            let key = { (code: UInt16) in
+                if let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                            characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code) { view.keyDown(with: e) }
+            }
+            if let g = (GCController.current ?? GCController.controllers().first)?.extendedGamepad, NSApp.isActive, window.isKeyWindow, NSApp.modalWindow == nil {
+                let x = g.leftThumbstick.xAxis.value, y = g.leftThumbstick.yAxis.value
+                let dir: UInt16 = g.dpad.left.isPressed || x < -0.6 ? 0x7b : g.dpad.right.isPressed || x > 0.6 ? 0x7c : g.dpad.up.isPressed || y > 0.6 ? 0x7e : g.dpad.down.isPressed || y < -0.6 ? 0x7d : 0
+                if dir != held { held = dir; next = t + 0.38; if dir != 0 { key(dir) } } else if dir != 0 && t >= next { next = t + 0.14; key(dir) }
+                let now: UInt32 = (g.buttonA.isPressed ? 1 : 0) | (g.buttonB.isPressed ? 2 : 0) | (g.buttonMenu.isPressed ? 4 : 0), down = now & ~was; was = now
+                if down & 1 != 0 { key(0x24) } else if down & 2 != 0 { key(0x35) } else if down & 4 != 0, view.playEnabled { view.onPlay?() }
+            } else { held = 0; was = 0 }
+            view.needsDisplay = true
+            if timing && t - lastT >= 1 { print(String(format: "fps: %.0f", Double(view.framesDrawn) / (t - lastT))); view.framesDrawn = 0; lastT = t; if t > 6 { NSApp.terminate(nil) } }
+        }
+        RunLoop.main.add(timer, forMode: .common)
     }
     func updateChoice() -> LaunchRow.Choice {
         updater?.choice(updateState, latest: latestCommit) ?? Updater(script: URL(fileURLWithPath: "/"), branch: "main", built: "").choice(.unavailable, latest: nil)
@@ -265,7 +321,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
             defaults.set(startRow.index, forKey: "mode"); defaults.set(sizeRow.index, forKey: "resolution")
             defaults.set(difficultyRow.index, forKey: "difficulty"); defaults.set(fullscreenRow.value == "fullscreen", forKey: "fullscreen")
             defaults.set(frameRateRow.index, forKey: "frameRate"); defaults.set(vsyncRow.value == "on", forKey: "vsync")
-            defaults.set(notchRow.value == "around", forKey: "aroundNotch")
+            defaults.set(notchRow.value == "around", forKey: "aroundNotch"); defaults.set(crashRow.value == "on", forKey: "crashLog")
             try start()
         } catch { NSAlert(error: error).runModal() }
     }
@@ -297,12 +353,15 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 flock(self.sessionLock, LOCK_UN); close(self.sessionLock); self.sessionLock = -1
                 if testScript != nil { exit(result.terminationStatus) }
                 self.window.makeKeyAndOrderFront(nil); NSApp.unhide(nil); NSApp.activate(ignoringOtherApps: true)
-                if result.terminationStatus != 0 || self.lastFailure != nil || self.runtimeFailure() != nil {
+                let failure = self.lastFailure ?? self.runtimeFailure()
+                if (result.terminationStatus != 0 || failure != nil) && self.defaults.bool(forKey: "crashLog") {
+                    self.showCrash(status: result.terminationStatus, signalled: result.terminationReason == .uncaughtSignal, failure: failure, pid: result.processIdentifier)
+                } else if result.terminationStatus != 0 || failure != nil {
                     let alert = NSAlert(); alert.messageText = "Brutal Half-Life stopped unexpectedly"
                     alert.informativeText = "Open Files & Log to inspect Last Run.log and earlier Play Logs. macOS crash reports are in Console. Your saves remain in Saved Games."; alert.runModal()
                 }
             }}
-            child = p; try p.run()
+            child = p; try p.run(); started = Date()
             if testScript == nil {
                 window.orderOut(nil); NSApp.hide(nil)
                 crashMonitor = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -317,6 +376,24 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } catch {
             child = nil; try? output?.close(); output = nil
             flock(sessionLock, LOCK_UN); close(sessionLock); sessionLock = -1; throw error
+        }
+    }
+    /// The crash log: the report composed (after waiting for the system's summary of a crash on a signal), saved, shown.
+    func showCrash(status: Int32, signalled: Bool, failure: String?, pid: Int32) {
+        let name = Bundle.main.executableURL?.lastPathComponent ?? "BrutalHalfLife", since = started
+        let ended = signalled ? "crashed on signal \(status) (\(CrashLog.signals[status] ?? "signal"))" : status != 0 ? "exit status \(status)" : "the game reported an error"
+        let options = "\(fullscreenRow.label), \(notchRow.label), \(sizeRow.label), \(frameRateRow.label), VSync \(vsyncRow.label)"
+        let build = Updater.installed()?.built ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "local build")
+        let log = (try? String(contentsOf: installation.log, encoding: .utf8)) ?? ""
+        let data = installation.data
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ips = signalled && status != SIGTERM && status != SIGKILL ? CrashLog.waitForIps(process: name, pid: pid, since: since) : nil
+            let details = [failure ?? "", String(format: "Played: %.0f s", Date().timeIntervalSince(since))]
+            let r = CrashLog.report(build: build, options: options, ended: ended, details: details, apple: ips.flatMap { CrashLog.appleText($0, version: build) }, log: log)
+            DispatchQueue.main.async {
+                let file = CrashLog.save(r.full, data: data)
+                CrashLog.present(heading: "\(CrashLog.game) stopped unexpectedly.", text: r.full, why: failure ?? ended, file: file, start: r.start)
+            }
         }
     }
     func runtimeFailure() -> String? {
@@ -341,5 +418,19 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 if CommandLine.arguments.dropFirst().first == "--run-engine" { runBundledEngine() }
+#if DROPIN   // (only tools/make_dropin.sh links the setup window: swiftc -D DROPIN)
+/* The drag-and-drop app (tools/make_dropin.sh): its setup window (recomp setup's setup_ui.m, linked in) builds the game from the
+ * player's copy first, then says where it is; this process never loads the game (game.json's bound_symbol is ""). */
+@_silgen_name("ds_easy_install") func ds_easy_install(_ exe: UnsafeMutablePointer<UnsafePointer<CChar>?>, _ game: UnsafeMutablePointer<UnsafePointer<CChar>?>,
+                                                      _ data: UnsafeMutablePointer<UnsafePointer<CChar>?>) -> Int32
+if let res = Bundle.main.resourceURL, FileManager.default.fileExists(atPath: res.appendingPathComponent("setup/game.json").path),
+   ProcessInfo.processInfo.environment["BHL_DATA_DIR"] == nil, !CommandLine.arguments.dropFirst().contains(where: { $0.hasPrefix("--") }) {   // (a plain launch: not --write-iconset or a test)
+    var exe: UnsafePointer<CChar>? = nil, game: UnsafePointer<CChar>? = nil, data: UnsafePointer<CChar>? = nil
+    if ds_easy_install(&exe, &game, &data) > 0, let exe, let data {
+        setenv("BHL_DATA_DIR", data, 1)
+        setenv("BHL_GAME_LIB", (String(cString: exe) as NSString).deletingLastPathComponent, 1)
+    }
+}
+#endif
 let app = NSApplication.shared
 let delegate = Launcher(); app.delegate = delegate; app.run()
